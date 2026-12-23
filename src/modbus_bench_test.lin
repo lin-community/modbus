@@ -1,0 +1,156 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchCrc16_256B(b: ^testing.Bench) {
+	let bufs: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let row = List[U8].WithCapacity(256)
+		var i: I64 = 0
+		for i < 256 {
+			row.Push((i * 31 + s * 73 + 17 & 0xFF) as U8)
+			i += 1
+		}
+		bufs.Push(row)
+		s += 1
+	}
+	b.SetBytes(256)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] & 3
+		idx.Set(0, idx[0] + 1)
+		let c = Crc16Modbus(bufs[pos].AsSlice())
+		sink.Set(0, sink[0] + c as I64)
+		b.Keep(c)
+	})
+	b.Keep(sink[0])
+	if sink[0] == 0 {
+		panic "BenchCrc16_256B sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchEncodeRtuFc03(b: ^testing.Bench) {
+	let limits = ModbusLimits.Default()
+	b.SetBytes(8)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		var out = Array[U8, 256].Zero()
+		let cur = idx[0]
+		let unitId = ((cur & 15) + 1) as U8
+		let addr = (cur * 13 & 0x0FFF) as U16
+		let count = ((cur & 7) + 1) as U16
+		idx.Set(0, cur + 1)
+		let n = match EncodeRtuReadHoldingInto(unitId, addr, count, limits, var out) {
+			.Ok(v) => v
+			.Err(_) => panic "BenchEncodeRtuFc03 failed"
+		}
+		let v = n + out[6] as I64 + out[7] as I64
+		sink.Set(0, sink[0] + v)
+		b.Keep(v)
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "BenchEncodeRtuFc03 sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchDecodeTcpFc03(b: ^testing.Bench) {
+	let limits = ModbusLimits.Default()
+	let frames: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let txId = (s + 1) as U16
+		let f = List[U8].WithCapacity(25)
+		f.Push((txId >> 8u16 & 0xFFu16) as U8)
+		f.Push((txId & 0xFFu16) as U8)
+		f.Push(0u8)
+		f.Push(0u8)
+		f.Push(0u8)
+		f.Push(19u8) // unitId(1) + fc(1) + byteCount(1) + 8*2(16)
+		f.Push((s + 1) as U8)
+		f.Push(FC_READ_HOLDING_REGISTERS)
+		f.Push(16u8)
+		var r: I64 = 0
+		for r < 8 {
+			f.Push((s * 11 + r & 0xFF) as U8)
+			f.Push((r * 23 + s & 0xFF) as U8)
+			r += 1
+		}
+		frames.Push(f)
+		s += 1
+	}
+	b.SetBytes(25)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let cur = idx[0]
+		let pos = cur & 3
+		idx.Set(0, cur + 1)
+		let txId = (pos + 1) as U16
+		let res = match DecodeTcpRegs(frames[pos].AsSlice(), txId, FC_READ_HOLDING_REGISTERS, limits) {
+			.Ok(c) => c
+			.Err(_) => panic "BenchDecodeTcpFc03 failed"
+		}
+		let v = res.count + res.values[0] as I64 + res.values[res.count - 1] as I64
+		sink.Set(0, sink[0] + v)
+		b.Keep(v)
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "BenchDecodeTcpFc03 sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchRoundTripFc16(b: ^testing.Bench) {
+	let limits = ModbusLimits.Default()
+	let payloads: List[List[U16]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let row = List[U16].WithCapacity(8)
+		var r: I64 = 0
+		for r < 8 {
+			row.Push((s * 257 + r * 37 & 0xFFFF) as U16)
+			r += 1
+		}
+		payloads.Push(row)
+		s += 1
+	}
+	let ackPdu: List[U8] = [FC_WRITE_MULTIPLE_REGISTERS, 0x00u8, 0x10u8, 0x00u8, 0x08u8]
+	b.SetBytes(29)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		var frameBuf = Array[U8, 260].Zero()
+		let cur = idx[0]
+		let pos = cur & 3
+		let txId = ((cur & 0x7FFF) + 1) as U16
+		idx.Set(0, cur + 1)
+		let n = match EncodeTcpWriteMultipleRegsInto(txId, 1u8, 0x0010u16, payloads[pos].AsSlice(), limits, var frameBuf) {
+			.Ok(v) => v
+			.Err(_) => panic "BenchRoundTripFc16 encode failed"
+		}
+		let frameSlice = frameBuf.AsSlice()
+		let hdr = match DecodeMbapHeader(frameSlice[0..n], limits) {
+			.Ok(h) => h
+			.Err(_) => panic "BenchRoundTripFc16 hdr failed"
+		}
+		let ack = match DecodePduWriteMultipleAck(ackPdu.AsSlice(), FC_WRITE_MULTIPLE_REGISTERS, limits) {
+			.Ok(a) => a
+			.Err(_) => panic "BenchRoundTripFc16 ack failed"
+		}
+		let v = n + hdr.txId as I64 + ack.quantity as I64
+		sink.Set(0, sink[0] + v)
+		b.Keep(v)
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "BenchRoundTripFc16 sink was not consumed"
+	}
+}

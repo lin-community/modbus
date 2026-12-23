@@ -1,0 +1,133 @@
+//! High-level Modbus request/response types and coil bit-packing helpers.
+
+/// High-level Modbus request PDU for FC01-FC06 and FC15-FC16.
+pub enum ModbusRequest {
+	ReadCoils(U16, U16)
+	ReadDiscreteInputs(U16, U16)
+	ReadHoldingRegisters(U16, U16)
+	ReadInputRegisters(U16, U16)
+	WriteSingleCoil(U16, Bool)
+	WriteSingleRegister(U16, U16)
+	WriteMultipleCoils(U16, List[Bool])
+	WriteMultipleRegisters(U16, List[U16])
+}
+
+/// High-level decoded Modbus response PDU for FC01-FC06 and FC15-FC16.
+pub enum ModbusResponse {
+	Coils(U8, List[U8])
+	Registers(U8, List[U16])
+	WriteSingle(U8, U16, U16)
+	WriteMultiple(U8, U16, U16)
+}
+
+/// Packs booleans LSB-first into Modbus wire bytes.
+pub fun PackCoils(coils: Slice[Bool]) -> List[U8] {
+	let n = coils.Len()
+	let byteCount = (n + 7) / 8
+	let out = List[U8].WithCapacity(byteCount)
+	var bIdx: I64 = 0
+	for bIdx < byteCount {
+		var byteVal: U8 = 0u8
+		var bit: I64 = 0
+		for bit < 8 {
+			let idx = bIdx * 8 + bit
+			if idx < n && coils[idx] {
+				byteVal = byteVal | 1u8 << bit as U8
+			}
+			bit += 1
+		}
+		out.Push(byteVal)
+		bIdx += 1
+	}
+	out
+}
+
+/// Unpacks `count` LSB-first coil bits from Modbus wire bytes.
+pub fun UnpackCoils(packed: Slice[U8], count: I64) -> List[Bool] {
+	let maxBits = packed.Len() * 8
+	let n = if count < 0 {
+		0
+	} else if count > maxBits {
+		maxBits
+	} else {
+		count
+	}
+	let out = List[Bool].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = packed[i / 8]
+		let bit = (i & 7) as U8
+		out.Push(b >> bit & 1u8 != 0u8)
+		i += 1
+	}
+	out
+}
+
+fun EncodeRequestPduToArray(req: ModbusRequest, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	match req {
+		.ReadCoils(addr, count) => EncodePduReadCoilsInto(addr, count, limits, var out, offset)
+		.ReadDiscreteInputs(addr, count) => EncodePduReadDiscreteInputsInto(addr, count, limits, var out, offset)
+		.ReadHoldingRegisters(addr, count) => EncodePduReadHoldingRegistersInto(addr, count, limits, var out, offset)
+		.ReadInputRegisters(addr, count) => EncodePduReadInputRegistersInto(addr, count, limits, var out, offset)
+		.WriteSingleCoil(addr, value) => EncodePduWriteSingleCoilInto(addr, value, limits, var out, offset)
+		.WriteSingleRegister(addr, value) => EncodePduWriteSingleRegisterInto(addr, value, limits, var out, offset)
+		.WriteMultipleCoils(addr, values) => {
+			if values.Len() < 1 || values.Len() > MAX_WRITE_COILS {
+				return .Err(.LimitExceeded)
+			}
+			let packed = PackCoils(values.AsSlice())
+			EncodePduWriteMultipleCoilsInto(addr, values.Len() as U16, packed.AsSlice(), limits, var out, offset)
+		}
+		.WriteMultipleRegisters(addr, values) => {
+			EncodePduWriteMultipleRegistersInto(addr, values.AsSlice(), limits, var out, offset)
+		}
+	}
+}
+
+fun DecodeResponsePdu(pdu: Slice[U8], limits: ModbusLimits) -> ModbusResponse ! ModbusError {
+	let fc = match ValidatePduHeader(pdu, limits) {
+		.Ok(v) => v
+		.Err(e) => return .Err(ErrorFromKind(e))
+	}
+	if fc == FC_READ_COILS || fc == FC_READ_DISCRETE_INPUTS {
+		let res = match DecodePduCoils(pdu, fc, limits) {
+			.Ok(c) => c
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		let out = List[U8].WithCapacity(res.byteCount)
+		var i: I64 = 0
+		for i < res.byteCount {
+			out.Push(res.data[i])
+			i += 1
+		}
+		return .Ok(.Coils(fc, out))
+	}
+	if fc == FC_READ_HOLDING_REGISTERS || fc == FC_READ_INPUT_REGISTERS {
+		let res = match DecodePduRegisters(pdu, fc, limits) {
+			.Ok(c) => c
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		let out = List[U16].WithCapacity(res.count)
+		var i: I64 = 0
+		for i < res.count {
+			out.Push(res.values[i])
+			i += 1
+		}
+		return .Ok(.Registers(fc, out))
+	}
+	if fc == FC_WRITE_SINGLE_COIL || fc == FC_WRITE_SINGLE_REGISTER {
+		let ack = match DecodePduWriteSingleAck(pdu, fc, limits) {
+			.Ok(a) => a
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		return .Ok(.WriteSingle(ack.fc, ack.addr, ack.value))
+	}
+	if fc == FC_WRITE_MULTIPLE_COILS || fc == FC_WRITE_MULTIPLE_REGISTERS {
+		let ack = match DecodePduWriteMultipleAck(pdu, fc, limits) {
+			.Ok(a) => a
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		return .Ok(.WriteMultiple(ack.fc, ack.addr, ack.quantity))
+	}
+	.Err(NewModbusError(.InvalidFunction, "unsupported function code"))
+}

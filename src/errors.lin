@@ -1,0 +1,124 @@
+//! Structured error types and pre-allocation limits for Modbus RTU/TCP.
+
+/// Structured classification for Modbus protocol, framing, and transport errors.
+pub enum ModbusErrorKind {
+	BadCrc
+	InvalidFrame
+	InvalidFunction
+	Exception(U8)
+	TransactionMismatch
+	LimitExceeded
+	Timeout
+	Io
+}
+
+/// Structured error returned by Modbus codecs and `ModbusTcpClient`.
+pub struct ModbusError {
+	pub kind: ModbusErrorKind
+	pub message: String
+}
+
+/// Pre-allocation bounds enforced before decoding frames or allocating buffers.
+pub struct ModbusLimits {
+	pub maxPduBytes: I64 = 253
+	pub maxRtuBytes: I64 = 256
+	pub maxRegs: I64 = 125
+}
+
+def ModbusLimits {
+	/// Returns standard Modbus Application Protocol V1.1b3 limits.
+	pub fun Default() -> ModbusLimits {
+		ModbusLimits{}
+	}
+
+	/// Returns true when all configured limits are strictly positive and consistent.
+	@NoGC
+	pub fun Validate(self) -> Bool {
+		self.maxPduBytes >= 2 && self.maxPduBytes <= 253 && self.maxRtuBytes >= 4 && self.maxRtuBytes <= 256 && self.maxRegs >= 1 && self.maxRegs <= 125
+	}
+}
+
+/// Returns the canonical name for a Modbus exception code (`0x01..0x0B`).
+pub fun ModbusExceptionName(code: U8) -> String {
+	match code {
+		0x01u8 => "illegal function"
+		0x02u8 => "illegal data address"
+		0x03u8 => "illegal data value"
+		0x04u8 => "server device failure"
+		0x05u8 => "acknowledge"
+		0x06u8 => "server device busy"
+		0x07u8 => "negative acknowledge"
+		0x08u8 => "memory parity error"
+		0x09u8 => "reserved exception 0x09"
+		0x0Au8 => "gateway path unavailable"
+		0x0Bu8 => "gateway target device failed to respond"
+		_ => "unknown exception"
+	}
+}
+
+def ModbusErrorKind: Eq, ToString {
+	pub fun Eq(self, other: ModbusErrorKind) -> Bool {
+		match self {
+			.BadCrc => match other {
+				.BadCrc => true
+				_ => false
+			}
+			.InvalidFrame => match other {
+				.InvalidFrame => true
+				_ => false
+			}
+			.InvalidFunction => match other {
+				.InvalidFunction => true
+				_ => false
+			}
+			.Exception(a) => match other {
+				.Exception(b) => a == b
+				_ => false
+			}
+			.TransactionMismatch => match other {
+				.TransactionMismatch => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BadCrc => "bad crc"
+			.InvalidFrame => "invalid frame"
+			.InvalidFunction => "invalid function"
+			.Exception(code) => "modbus exception " + (code as I64).ToString() + " (" + ModbusExceptionName(code) + ")"
+			.TransactionMismatch => "transaction mismatch"
+			.LimitExceeded => "limit exceeded"
+			.Timeout => "timeout"
+			.Io => "io error"
+		}
+	}
+}
+
+def ModbusError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Constructs a `ModbusError` with an explicit kind and message.
+pub fun NewModbusError(kind: ModbusErrorKind, message: String) -> ModbusError {
+	ModbusError{ kind: kind; message: message }
+}
+
+fun ErrorFromKind(kind: ModbusErrorKind) -> ModbusError {
+	ModbusError{ kind: kind; message: kind.ToString() }
+}

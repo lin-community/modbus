@@ -1,0 +1,169 @@
+//! Sans-IO Modbus TCP framing (7-byte MBAP header + PDU).
+
+/// Length of a Modbus TCP MBAP header in bytes.
+pub const MBAP_HEADER_LEN: I64 = 7
+
+/// Decoded 7-byte Modbus Application Protocol (MBAP) header.
+pub struct MbapHeader {
+	pub txId: U16
+	pub protocolId: U16
+	pub length: U16
+	pub unitId: U8
+}
+
+/// Decoded Modbus TCP response frame.
+pub struct TcpResponse {
+	pub header: MbapHeader
+	pub response: ModbusResponse
+}
+
+@NoGC
+fun WriteMbap(var out: Array[U8, 260], txId: U16, pduLen: I64, unitId: U8) {
+	let fieldLen = (1 + pduLen) as U16
+	out[0] = (txId >> 8u16 & 0x00FFu16) as U8
+	out[1] = (txId & 0x00FFu16) as U8
+	out[2] = 0u8
+	out[3] = 0u8
+	out[4] = (fieldLen >> 8u16 & 0x00FFu16) as U8
+	out[5] = (fieldLen & 0x00FFu16) as U8
+	out[6] = unitId
+}
+
+/// Parses and validates a 7-byte MBAP header prefix without allocating.
+@NoGC
+pub fun DecodeMbapHeader(data: Slice[U8], limits: ModbusLimits) -> MbapHeader ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	if data.Len() < MBAP_HEADER_LEN { return .Err(.InvalidFrame) }
+	let txId = data[0] as U16 << 8u16 | data[1] as U16
+	let protoId = data[2] as U16 << 8u16 | data[3] as U16
+	let length = data[4] as U16 << 8u16 | data[5] as U16
+	let unitId = data[6]
+	if protoId != 0u16 { return .Err(.InvalidFrame) }
+	let lenI = length as I64
+	if lenI < 2 { return .Err(.InvalidFrame) }
+	if lenI - 1 > limits.maxPduBytes { return .Err(.LimitExceeded) }
+	.Ok(MbapHeader{
+		txId: txId
+		protocolId: protoId
+		length: length
+		unitId: unitId
+	})
+}
+
+/// Zero-allocation `@NoGC` encoder for TCP FC03 Read Holding Registers into `out`.
+@NoGC
+pub fun EncodeTcpReadHoldingInto(txId: U16, unitId: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 260]) -> I64 ! ModbusErrorKind {
+	var pdu = Array[U8, 256].Zero()
+	let pduLen = match EncodePduReadHoldingRegistersInto(addr, count, limits, var pdu, 0) {
+		.Ok(n) => n
+		.Err(e) => return .Err(e)
+	}
+	WriteMbap(var out, txId, pduLen, unitId)
+	var i: I64 = 0
+	for i < pduLen {
+		out[MBAP_HEADER_LEN + i] = pdu[i]
+		i += 1
+	}
+	.Ok(MBAP_HEADER_LEN + pduLen)
+}
+
+/// Zero-allocation `@NoGC` encoder for TCP FC16 Write Multiple Registers into `out`.
+@NoGC
+pub fun EncodeTcpWriteMultipleRegsInto(txId: U16, unitId: U8, addr: U16, values: Slice[U16], limits: ModbusLimits, var out: Array[U8, 260]) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let count = values.Len()
+	if count < 1 || count > MAX_WRITE_REGS || count > limits.maxRegs {
+		return .Err(.LimitExceeded)
+	}
+	let byteCount = count * 2
+	let pduLen = 6 + byteCount
+	if pduLen > limits.maxPduBytes { return .Err(.LimitExceeded) }
+	WriteMbap(var out, txId, pduLen, unitId)
+	out[MBAP_HEADER_LEN] = FC_WRITE_MULTIPLE_REGISTERS
+	out[MBAP_HEADER_LEN + 1] = (addr >> 8u16 & 0x00FFu16) as U8
+	out[MBAP_HEADER_LEN + 2] = (addr & 0x00FFu16) as U8
+	out[MBAP_HEADER_LEN + 3] = (count as U16 >> 8u16 & 0x00FFu16) as U8
+	out[MBAP_HEADER_LEN + 4] = (count as U16 & 0x00FFu16) as U8
+	out[MBAP_HEADER_LEN + 5] = byteCount as U8
+	var i: I64 = 0
+	for i < count {
+		let v = values[i]
+		out[MBAP_HEADER_LEN + 6 + i * 2] = (v >> 8u16 & 0x00FFu16) as U8
+		out[MBAP_HEADER_LEN + 7 + i * 2] = (v & 0x00FFu16) as U8
+		i += 1
+	}
+	.Ok(MBAP_HEADER_LEN + pduLen)
+}
+
+/// Zero-allocation `@NoGC` decoder for TCP FC03/FC04 register responses.
+@NoGC
+pub fun DecodeTcpRegs(frame: Slice[U8], expectedTxId: U16, expectedFc: U8, limits: ModbusLimits) -> DecodedRegisters ! ModbusErrorKind {
+	let hdr = match DecodeMbapHeader(frame, limits) {
+		.Ok(h) => h
+		.Err(e) => return .Err(e)
+	}
+	let totalLen = 6 + hdr.length as I64
+	if frame.Len() != totalLen { return .Err(.InvalidFrame) }
+	if hdr.txId != expectedTxId { return .Err(.TransactionMismatch) }
+	let pdu = frame[MBAP_HEADER_LEN..totalLen]
+	DecodePduRegisters(pdu, expectedFc, limits)
+}
+
+/// Encodes a Modbus TCP request frame (7B MBAP + PDU) with default `ModbusLimits`.
+pub fun EncodeTcpRequest(txId: U16, unitId: U8, req: ModbusRequest) -> List[U8] ! ModbusError {
+	EncodeTcpRequestWith(txId, unitId, req, ModbusLimits.Default())
+}
+
+/// Encodes a Modbus TCP request frame enforcing `limits`.
+pub fun EncodeTcpRequestWith(txId: U16, unitId: U8, req: ModbusRequest, limits: ModbusLimits) -> List[U8] ! ModbusError {
+	if !limits.Validate() {
+		return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+	}
+	var pdu = Array[U8, 256].Zero()
+	let pduLen = match EncodeRequestPduToArray(req, limits, var pdu, 0) {
+		.Ok(n) => n
+		.Err(e) => return .Err(ErrorFromKind(e))
+	}
+	let totalLen = MBAP_HEADER_LEN + pduLen
+	let fieldLen = (1 + pduLen) as U16
+	let out = List[U8].WithCapacity(totalLen)
+	out.Push((txId >> 8u16 & 0x00FFu16) as U8)
+	out.Push((txId & 0x00FFu16) as U8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push((fieldLen >> 8u16 & 0x00FFu16) as U8)
+	out.Push((fieldLen & 0x00FFu16) as U8)
+	out.Push(unitId)
+	var i: I64 = 0
+	for i < pduLen {
+		out.Push(pdu[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes a Modbus TCP response frame and verifies `txId == expectedTxId`.
+pub fun DecodeTcpResponse(frame: Slice[U8], expectedTxId: U16) -> TcpResponse ! ModbusError {
+	DecodeTcpResponseWith(frame, expectedTxId, ModbusLimits.Default())
+}
+
+/// Decodes a Modbus TCP response frame enforcing `expectedTxId` and `limits`.
+pub fun DecodeTcpResponseWith(frame: Slice[U8], expectedTxId: U16, limits: ModbusLimits) -> TcpResponse ! ModbusError {
+	let hdr = match DecodeMbapHeader(frame, limits) {
+		.Ok(h) => h
+		.Err(e) => return .Err(ErrorFromKind(e))
+	}
+	let totalLen = 6 + hdr.length as I64
+	if frame.Len() != totalLen {
+		return .Err(NewModbusError(.InvalidFrame, "tcp frame length does not match MBAP header"))
+	}
+	if hdr.txId != expectedTxId {
+		return .Err(NewModbusError(.TransactionMismatch, "unexpected transaction id"))
+	}
+	let pdu = frame[MBAP_HEADER_LEN..totalLen]
+	let resp = match DecodeResponsePdu(pdu, limits) {
+		.Ok(r) => r
+		.Err(e) => return .Err(e)
+	}
+	.Ok(TcpResponse{ header: hdr; response: resp })
+}

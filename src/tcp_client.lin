@@ -1,0 +1,307 @@
+//! Thin Modbus TCP client built on top of the Sans-IO framing core (`std.net`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+
+/// Connected Modbus TCP client wrapping a `std.net.TcpStream`.
+pub struct ModbusTcpClient {
+	stream: net.TcpStream
+	nextTxId: U16
+	timeoutMs: I64
+	limits: ModbusLimits
+	rxBuf: List[U8]
+	closed: Bool
+}
+
+fun MapIoError(err: io.IoError) -> ModbusError {
+	match err.kind {
+		.TimedOut => NewModbusError(.Timeout, err.ToString())
+		.WouldBlock => NewModbusError(.Timeout, err.ToString())
+		_ => NewModbusError(.Io, err.ToString())
+	}
+}
+
+fun ResolveEndpoint(host: String, port: U16) -> net.SocketAddr ! ModbusError {
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => return .Ok(net.SocketAddr.New(ip, port))
+		.None => {}
+	}
+	let addrs = match net.Resolve(host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(MapIoError(e))
+	}
+	if addrs.Len() == 0 {
+		return .Err(NewModbusError(.Io, "no addresses resolved for host: " + host))
+	}
+	.Ok(net.SocketAddr.New(addrs[0], port))
+}
+
+fun WriteAll(var stream: net.TcpStream, data: Slice[U8]) -> Unit ! ModbusError {
+	var sent: I64 = 0
+	let total = data.Len()
+	for sent < total {
+		let chunk = data[sent..total]
+		let n = match stream.Write(chunk) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapIoError(e))
+		}
+		if n <= 0 { return .Err(NewModbusError(.Io, "socket closed while writing")) }
+		sent += n
+	}
+	.Ok(.())
+}
+
+fun ReadExactInto(var stream: net.TcpStream, var dst: List[U8], count: I64) -> Unit ! ModbusError {
+	let target = dst.Len() + count
+	for dst.Len() < target {
+		let rem = target - dst.Len()
+		let n = match stream.Read(dst, rem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapIoError(e))
+		}
+		if n == 0 {
+			return .Err(NewModbusError(.Io, "unexpected EOF reading modbus frame"))
+		}
+	}
+	.Ok(.())
+}
+
+def ModbusTcpClient {
+	/// Connects to a Modbus TCP endpoint with default `ModbusLimits`.
+	pub fun Connect(host: String, port: U16, timeoutMs: I64) -> ModbusTcpClient ! ModbusError {
+		ModbusTcpClient.ConnectWith(host, port, timeoutMs, ModbusLimits.Default())
+	}
+
+	/// Connects to a Modbus TCP endpoint with explicit `ModbusLimits`.
+	pub fun ConnectWith(host: String, port: U16, timeoutMs: I64, limits: ModbusLimits) -> ModbusTcpClient ! ModbusError {
+		if !limits.Validate() {
+			return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+		}
+		let addr = match ResolveEndpoint(host, port) {
+			.Ok(a) => a
+			.Err(e) => return .Err(e)
+		}
+		let timeout = if timeoutMs > 0 { time.Duration.FromMillis(timeoutMs) } else { time.Duration.Zero() }
+		var stream = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ timeout: timeout; noDelay: true; keepAlive: false }) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapIoError(e))
+		}
+		stream.SetReadTimeout(timeout)
+		stream.SetWriteTimeout(timeout)
+		.Ok(ModbusTcpClient{
+			stream: stream
+			nextTxId: 1u16
+			timeoutMs: timeoutMs
+			limits: limits
+			rxBuf: List[U8].WithCapacity(260)
+			closed: false
+		})
+	}
+
+	fun NextTxId(var self) -> U16 {
+		let id = self.nextTxId
+		self.nextTxId = if id == 65535u16 { 1u16 } else { id + 1u16 }
+		id
+	}
+
+	fun Exchange(var self, unitId: U8, req: ModbusRequest) -> ModbusResponse ! ModbusError {
+		if self.closed { return .Err(NewModbusError(.Io, "client is closed")) }
+		let txId = self.NextTxId()
+		let frame = match EncodeTcpRequestWith(txId, unitId, req, self.limits) {
+			.Ok(f) => f
+			.Err(e) => return .Err(e)
+		}
+		match WriteAll(var self.stream, frame.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		self.rxBuf.Clear()
+		match ReadExactInto(var self.stream, var self.rxBuf, MBAP_HEADER_LEN) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let hdr = match DecodeMbapHeader(self.rxBuf.AsSlice(), self.limits) {
+			.Ok(h) => h
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		let pduLen = hdr.length as I64 - 1
+		match ReadExactInto(var self.stream, var self.rxBuf, pduLen) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let resp = match DecodeTcpResponseWith(self.rxBuf.AsSlice(), txId, self.limits) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		if resp.header.unitId != unitId {
+			return .Err(NewModbusError(.InvalidFrame, "unit id mismatch in tcp response"))
+		}
+		.Ok(resp.response)
+	}
+
+	/// Reads `count` coils starting at `addr` (FC01).
+	pub fun ReadCoils(var self, unitId: U8, addr: U16, count: U16) -> List[Bool] ! ModbusError {
+		let resp = match self.Exchange(unitId, .ReadCoils(addr, count)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.Coils(fc, data) => {
+				if fc != FC_READ_COILS {
+					return .Err(NewModbusError(.InvalidFunction, "unexpected function code for FC01"))
+				}
+				.Ok(UnpackCoils(data.AsSlice(), count as I64))
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC01"))
+		}
+	}
+
+	/// Reads `count` discrete inputs starting at `addr` (FC02).
+	pub fun ReadDiscreteInputs(var self, unitId: U8, addr: U16, count: U16) -> List[Bool] ! ModbusError {
+		let resp = match self.Exchange(unitId, .ReadDiscreteInputs(addr, count)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.Coils(fc, data) => {
+				if fc != FC_READ_DISCRETE_INPUTS {
+					return .Err(NewModbusError(.InvalidFunction, "unexpected function code for FC02"))
+				}
+				.Ok(UnpackCoils(data.AsSlice(), count as I64))
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC02"))
+		}
+	}
+
+	/// Reads `count` holding registers starting at `addr` (FC03).
+	pub fun ReadHoldingRegisters(var self, unitId: U8, addr: U16, count: U16) -> List[U16] ! ModbusError {
+		let resp = match self.Exchange(unitId, .ReadHoldingRegisters(addr, count)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.Registers(fc, values) => {
+				if fc != FC_READ_HOLDING_REGISTERS {
+					return .Err(NewModbusError(.InvalidFunction, "unexpected function code for FC03"))
+				}
+				if values.Len() != count as I64 {
+					return .Err(NewModbusError(.InvalidFrame, "register count mismatch"))
+				}
+				.Ok(values)
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC03"))
+		}
+	}
+
+	/// Reads `count` input registers starting at `addr` (FC04).
+	pub fun ReadInputRegisters(var self, unitId: U8, addr: U16, count: U16) -> List[U16] ! ModbusError {
+		let resp = match self.Exchange(unitId, .ReadInputRegisters(addr, count)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.Registers(fc, values) => {
+				if fc != FC_READ_INPUT_REGISTERS {
+					return .Err(NewModbusError(.InvalidFunction, "unexpected function code for FC04"))
+				}
+				if values.Len() != count as I64 {
+					return .Err(NewModbusError(.InvalidFrame, "register count mismatch"))
+				}
+				.Ok(values)
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC04"))
+		}
+	}
+
+	/// Writes a single coil at `addr` (FC05).
+	pub fun WriteSingleCoil(var self, unitId: U8, addr: U16, value: Bool) -> Unit ! ModbusError {
+		let resp = match self.Exchange(unitId, .WriteSingleCoil(addr, value)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let expectedVal = if value { 0xFF00u16 } else { 0x0000u16 }
+		match resp {
+			.WriteSingle(fc, echoAddr, echoVal) => {
+				if fc != FC_WRITE_SINGLE_COIL || echoAddr != addr || echoVal != expectedVal {
+					return .Err(NewModbusError(.InvalidFrame, "FC05 echo mismatch"))
+				}
+				.Ok(.())
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC05"))
+		}
+	}
+
+	/// Writes a single holding register at `addr` (FC06).
+	pub fun WriteSingleRegister(var self, unitId: U8, addr: U16, value: U16) -> Unit ! ModbusError {
+		let resp = match self.Exchange(unitId, .WriteSingleRegister(addr, value)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.WriteSingle(fc, echoAddr, echoVal) => {
+				if fc != FC_WRITE_SINGLE_REGISTER || echoAddr != addr || echoVal != value {
+					return .Err(NewModbusError(.InvalidFrame, "FC06 echo mismatch"))
+				}
+				.Ok(.())
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC06"))
+		}
+	}
+
+	/// Writes multiple coils starting at `addr` (FC15).
+	pub fun WriteMultipleCoils(var self, unitId: U8, addr: U16, values: Slice[Bool]) -> Unit ! ModbusError {
+		let list = List[Bool].WithCapacity(values.Len())
+		var i: I64 = 0
+		for i < values.Len() {
+			list.Push(values[i])
+			i += 1
+		}
+		let resp = match self.Exchange(unitId, .WriteMultipleCoils(addr, list)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.WriteMultiple(fc, echoAddr, echoQty) => {
+				if fc != FC_WRITE_MULTIPLE_COILS || echoAddr != addr || echoQty as I64 != values.Len() {
+					return .Err(NewModbusError(.InvalidFrame, "FC15 echo mismatch"))
+				}
+				.Ok(.())
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC15"))
+		}
+	}
+
+	/// Writes multiple holding registers starting at `addr` (FC16).
+	pub fun WriteMultipleRegisters(var self, unitId: U8, addr: U16, values: Slice[U16]) -> Unit ! ModbusError {
+		let list = List[U16].WithCapacity(values.Len())
+		var i: I64 = 0
+		for i < values.Len() {
+			list.Push(values[i])
+			i += 1
+		}
+		let resp = match self.Exchange(unitId, .WriteMultipleRegisters(addr, list)) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		match resp {
+			.WriteMultiple(fc, echoAddr, echoQty) => {
+				if fc != FC_WRITE_MULTIPLE_REGISTERS || echoAddr != addr || echoQty as I64 != values.Len() {
+					return .Err(NewModbusError(.InvalidFrame, "FC16 echo mismatch"))
+				}
+				.Ok(.())
+			}
+			_ => .Err(NewModbusError(.InvalidFrame, "unexpected response variant for FC16"))
+		}
+	}
+
+	/// Closes the underlying TCP connection (idempotent).
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+		}
+	}
+}

@@ -1,0 +1,334 @@
+//! Zero-allocation Modbus PDU encoder and decoder (`@NoGC`).
+//!
+//! Supports FC01-FC06, FC15-FC16, and exception codes `0x01..0x0B` per
+//! Modbus Application Protocol Specification V1.1b3.
+
+/// Read Coils (FC01).
+pub const FC_READ_COILS: U8 = 0x01u8
+
+/// Read Discrete Inputs (FC02).
+pub const FC_READ_DISCRETE_INPUTS: U8 = 0x02u8
+
+/// Read Holding Registers (FC03).
+pub const FC_READ_HOLDING_REGISTERS: U8 = 0x03u8
+
+/// Read Input Registers (FC04).
+pub const FC_READ_INPUT_REGISTERS: U8 = 0x04u8
+
+/// Write Single Coil (FC05).
+pub const FC_WRITE_SINGLE_COIL: U8 = 0x05u8
+
+/// Write Single Register (FC06).
+pub const FC_WRITE_SINGLE_REGISTER: U8 = 0x06u8
+
+/// Write Multiple Coils (FC15 / 0x0F).
+pub const FC_WRITE_MULTIPLE_COILS: U8 = 0x0Fu8
+
+/// Write Multiple Registers (FC16 / 0x10).
+pub const FC_WRITE_MULTIPLE_REGISTERS: U8 = 0x10u8
+
+/// High-bit flag marking a Modbus exception response (`fc | 0x80`).
+pub const EXCEPTION_FLAG: U8 = 0x80u8
+
+/// Maximum coils allowed in a single FC01/FC02 read request.
+pub const MAX_READ_COILS: I64 = 2000
+
+/// Maximum coils allowed in a single FC15 write request.
+pub const MAX_WRITE_COILS: I64 = 1968
+
+/// Maximum registers allowed in a single FC16 write request (PDU <= 253B).
+pub const MAX_WRITE_REGS: I64 = 123
+
+/// Maximum coil response payload bytes (`2000 / 8`).
+pub const MAX_COIL_BYTES: I64 = 250
+
+/// Fixed-capacity zero-alloc register array returned by `@NoGC` decoders.
+pub struct DecodedRegisters {
+	pub count: I64
+	pub values: Array[U16, 125]
+}
+
+/// Fixed-capacity zero-alloc packed coil array returned by `@NoGC` decoders.
+pub struct DecodedCoils {
+	pub byteCount: I64
+	pub data: Array[U8, 250]
+}
+
+/// Decoded echo acknowledgement for FC05 or FC06.
+pub struct WriteSingleAck {
+	pub fc: U8
+	pub addr: U16
+	pub value: U16
+}
+
+/// Decoded echo acknowledgement for FC15 or FC16.
+pub struct WriteMultipleAck {
+	pub fc: U8
+	pub addr: U16
+	pub quantity: U16
+}
+
+/// Returns true if `fc` is one of FC01-FC06 or FC15-FC16.
+@NoGC
+pub fun IsSupportedFunction(fc: U8) -> Bool {
+	fc >= FC_READ_COILS && fc <= FC_WRITE_SINGLE_REGISTER || fc == FC_WRITE_MULTIPLE_COILS || fc == FC_WRITE_MULTIPLE_REGISTERS
+}
+
+@NoGC
+fun WriteU16Be(var out: Array[U8, 256], offset: I64, val: U16) {
+	out[offset] = (val >> 8u16 & 0x00FFu16) as U8
+	out[offset + 1] = (val & 0x00FFu16) as U8
+}
+
+@NoGC
+fun ReadU16Be(data: Slice[U8], offset: I64) -> U16 {
+	data[offset] as U16 << 8u16 | data[offset + 1] as U16
+}
+
+@NoGC
+fun EncodeReadBitsInto(fc: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let c = count as I64
+	if c < 1 || c > MAX_READ_COILS { return .Err(.LimitExceeded) }
+	if 5 > limits.maxPduBytes || offset < 0 || offset + 5 > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = fc
+	WriteU16Be(var out, offset + 1, addr)
+	WriteU16Be(var out, offset + 3, count)
+	.Ok(5)
+}
+
+@NoGC
+fun EncodeReadRegsInto(fc: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let c = count as I64
+	if c < 1 || c > limits.maxRegs { return .Err(.LimitExceeded) }
+	if 5 > limits.maxPduBytes || offset < 0 || offset + 5 > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = fc
+	WriteU16Be(var out, offset + 1, addr)
+	WriteU16Be(var out, offset + 3, count)
+	.Ok(5)
+}
+
+/// Encodes an FC01 Read Coils request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduReadCoilsInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	EncodeReadBitsInto(FC_READ_COILS, addr, count, limits, var out, offset)
+}
+
+/// Encodes an FC02 Read Discrete Inputs request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduReadDiscreteInputsInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	EncodeReadBitsInto(FC_READ_DISCRETE_INPUTS, addr, count, limits, var out, offset)
+}
+
+/// Encodes an FC03 Read Holding Registers request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduReadHoldingRegistersInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	EncodeReadRegsInto(FC_READ_HOLDING_REGISTERS, addr, count, limits, var out, offset)
+}
+
+/// Encodes an FC04 Read Input Registers request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduReadInputRegistersInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	EncodeReadRegsInto(FC_READ_INPUT_REGISTERS, addr, count, limits, var out, offset)
+}
+
+/// Encodes an FC05 Write Single Coil request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduWriteSingleCoilInto(addr: U16, on: Bool, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() || 5 > limits.maxPduBytes || offset < 0 || offset + 5 > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = FC_WRITE_SINGLE_COIL
+	WriteU16Be(var out, offset + 1, addr)
+	let raw = if on { 0xFF00u16 } else { 0x0000u16 }
+	WriteU16Be(var out, offset + 3, raw)
+	.Ok(5)
+}
+
+/// Encodes an FC06 Write Single Register request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduWriteSingleRegisterInto(addr: U16, value: U16, limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() || 5 > limits.maxPduBytes || offset < 0 || offset + 5 > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = FC_WRITE_SINGLE_REGISTER
+	WriteU16Be(var out, offset + 1, addr)
+	WriteU16Be(var out, offset + 3, value)
+	.Ok(5)
+}
+
+/// Encodes an FC15 Write Multiple Coils request PDU into `out[offset..]`.
+///
+/// `packed` holds LSB-first coil bits with exact length `(coilCount + 7) / 8`.
+@NoGC
+pub fun EncodePduWriteMultipleCoilsInto(addr: U16, coilCount: U16, packed: Slice[U8], limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let c = coilCount as I64
+	if c < 1 || c > MAX_WRITE_COILS { return .Err(.LimitExceeded) }
+	let byteCount = (c + 7) / 8
+	if packed.Len() != byteCount { return .Err(.InvalidFrame) }
+	let pduLen = 6 + byteCount
+	if pduLen > limits.maxPduBytes || offset < 0 || offset + pduLen > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = FC_WRITE_MULTIPLE_COILS
+	WriteU16Be(var out, offset + 1, addr)
+	WriteU16Be(var out, offset + 3, coilCount)
+	out[offset + 5] = byteCount as U8
+	var i: I64 = 0
+	for i < byteCount {
+		out[offset + 6 + i] = packed[i]
+		i += 1
+	}
+	.Ok(pduLen)
+}
+
+/// Encodes an FC16 Write Multiple Registers request PDU into `out[offset..]`.
+@NoGC
+pub fun EncodePduWriteMultipleRegistersInto(addr: U16, values: Slice[U16], limits: ModbusLimits, var out: Array[U8, 256], offset: I64) -> I64 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let count = values.Len()
+	if count < 1 || count > MAX_WRITE_REGS || count > limits.maxRegs {
+		return .Err(.LimitExceeded)
+	}
+	let byteCount = count * 2
+	let pduLen = 6 + byteCount
+	if pduLen > limits.maxPduBytes || offset < 0 || offset + pduLen > 256 {
+		return .Err(.LimitExceeded)
+	}
+	out[offset] = FC_WRITE_MULTIPLE_REGISTERS
+	WriteU16Be(var out, offset + 1, addr)
+	WriteU16Be(var out, offset + 3, count as U16)
+	out[offset + 5] = byteCount as U8
+	var i: I64 = 0
+	for i < count {
+		WriteU16Be(var out, offset + 6 + i * 2, values[i])
+		i += 1
+	}
+	.Ok(pduLen)
+}
+
+/// Validates basic PDU length, exception flag (`0x01..0x0B`), and function code support.
+///
+/// On success, returns the function code.
+@NoGC
+pub fun ValidatePduHeader(pdu: Slice[U8], limits: ModbusLimits) -> U8 ! ModbusErrorKind {
+	if !limits.Validate() { return .Err(.LimitExceeded) }
+	let n = pdu.Len()
+	if n < 1 { return .Err(.InvalidFrame) }
+	if n > limits.maxPduBytes { return .Err(.LimitExceeded) }
+	let fc = pdu[0]
+	if fc & EXCEPTION_FLAG != 0u8 {
+		let baseFc = fc & 0x7Fu8
+		if !IsSupportedFunction(baseFc) { return .Err(.InvalidFunction) }
+		if n != 2 { return .Err(.InvalidFrame) }
+		let code = pdu[1]
+		if code >= 0x01u8 && code <= 0x0Bu8 { return .Err(.Exception(code)) }
+		return .Err(.InvalidFrame)
+	}
+	if !IsSupportedFunction(fc) { return .Err(.InvalidFunction) }
+	.Ok(fc)
+}
+
+/// Decodes an FC03/FC04 register read response PDU without heap allocation.
+@NoGC
+pub fun DecodePduRegisters(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> DecodedRegisters ! ModbusErrorKind {
+	let fc = match ValidatePduHeader(pdu, limits) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if expectedFc != FC_READ_HOLDING_REGISTERS && expectedFc != FC_READ_INPUT_REGISTERS {
+		return .Err(.InvalidFunction)
+	}
+	if fc != expectedFc { return .Err(.InvalidFunction) }
+	let n = pdu.Len()
+	if n < 4 { return .Err(.InvalidFrame) }
+	let byteCount = pdu[1] as I64
+	if byteCount < 2 || byteCount & 1 != 0 { return .Err(.InvalidFrame) }
+	let count = byteCount / 2
+	if count > limits.maxRegs { return .Err(.LimitExceeded) }
+	if n != 2 + byteCount { return .Err(.InvalidFrame) }
+	var out = Array[U16, 125].Zero()
+	var i: I64 = 0
+	for i < count {
+		out[i] = ReadU16Be(pdu, 2 + i * 2)
+		i += 1
+	}
+	.Ok(DecodedRegisters{ count: count; values: out })
+}
+
+/// Decodes an FC01/FC02 coil/discrete-input response PDU without heap allocation.
+@NoGC
+pub fun DecodePduCoils(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> DecodedCoils ! ModbusErrorKind {
+	let fc = match ValidatePduHeader(pdu, limits) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if expectedFc != FC_READ_COILS && expectedFc != FC_READ_DISCRETE_INPUTS {
+		return .Err(.InvalidFunction)
+	}
+	if fc != expectedFc { return .Err(.InvalidFunction) }
+	let n = pdu.Len()
+	if n < 3 { return .Err(.InvalidFrame) }
+	let byteCount = pdu[1] as I64
+	if byteCount < 1 { return .Err(.InvalidFrame) }
+	if byteCount > MAX_COIL_BYTES { return .Err(.LimitExceeded) }
+	if n != 2 + byteCount { return .Err(.InvalidFrame) }
+	var out = Array[U8, 250].Zero()
+	var i: I64 = 0
+	for i < byteCount {
+		out[i] = pdu[2 + i]
+		i += 1
+	}
+	.Ok(DecodedCoils{ byteCount: byteCount; data: out })
+}
+
+/// Decodes an FC05 or FC06 response PDU.
+@NoGC
+pub fun DecodePduWriteSingleAck(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> WriteSingleAck ! ModbusErrorKind {
+	let fc = match ValidatePduHeader(pdu, limits) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if expectedFc != FC_WRITE_SINGLE_COIL && expectedFc != FC_WRITE_SINGLE_REGISTER {
+		return .Err(.InvalidFunction)
+	}
+	if fc != expectedFc { return .Err(.InvalidFunction) }
+	if pdu.Len() != 5 { return .Err(.InvalidFrame) }
+	let addr = ReadU16Be(pdu, 1)
+	let value = ReadU16Be(pdu, 3)
+	if fc == FC_WRITE_SINGLE_COIL && value != 0x0000u16 && value != 0xFF00u16 {
+		return .Err(.InvalidFrame)
+	}
+	.Ok(WriteSingleAck{ fc: fc; addr: addr; value: value })
+}
+
+/// Decodes an FC15 or FC16 response PDU.
+@NoGC
+pub fun DecodePduWriteMultipleAck(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> WriteMultipleAck ! ModbusErrorKind {
+	let fc = match ValidatePduHeader(pdu, limits) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if expectedFc != FC_WRITE_MULTIPLE_COILS && expectedFc != FC_WRITE_MULTIPLE_REGISTERS {
+		return .Err(.InvalidFunction)
+	}
+	if fc != expectedFc { return .Err(.InvalidFunction) }
+	if pdu.Len() != 5 { return .Err(.InvalidFrame) }
+	let addr = ReadU16Be(pdu, 1)
+	let qty = ReadU16Be(pdu, 3)
+	let q = qty as I64
+	if fc == FC_WRITE_MULTIPLE_COILS {
+		if q < 1 || q > MAX_WRITE_COILS { return .Err(.LimitExceeded) }
+	} else {
+		if q < 1 || q > MAX_WRITE_REGS || q > limits.maxRegs {
+			return .Err(.LimitExceeded)
+		}
+	}
+	.Ok(WriteMultipleAck{ fc: fc; addr: addr; quantity: qty })
+}

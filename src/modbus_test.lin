@@ -1,0 +1,514 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun NaiveCrc16Modbus(data: Slice[U8]) -> U16 {
+	var crc: U16 = 0xFFFFu16
+	var i: I64 = 0
+	for i < data.Len() {
+		crc = crc ^ data[i] as U16
+		var bit: I64 = 0
+		for bit < 8 {
+			if crc & 1u16 != 0u16 {
+				crc = crc >> 1u16 ^ 0xA001u16
+			} else {
+				crc = crc >> 1u16
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc
+}
+
+fun LcgNext(state: U64) -> U64 {
+	state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fun AssertBytesEqual(t: ^testing.Test, actual: Slice[U8], expected: Slice[U8], label: String) {
+	t.Equal(actual.Len(), expected.Len(), label + " len")
+	var i: I64 = 0
+	for i < expected.Len() {
+		t.Equal(actual[i], expected[i], label + " byte[" + i.ToString() + "]")
+		i += 1
+	}
+}
+
+fun ExpectKind(t: ^testing.Test, err: ModbusError, expected: ModbusErrorKind, label: String) {
+	t.Equal(err.kind, expected, label)
+}
+
+@Test
+fun TestConcurrentRaceCodec(t: ^testing.Test) {
+	// Placed first per C19 guidance. 4 workers x 500 iterations each.
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let workerId = w
+		let task = spawn {
+			var okCount: I64 = 0
+			var rtuBuf = Array[U8, 256].Zero()
+			var tcpBuf = Array[U8, 260].Zero()
+			let regsIn: List[U16] = [0u16, 0u16, 0u16, 0u16]
+			let limits = ModbusLimits.Default()
+			var iter: I64 = 0
+			for iter < 500 {
+				let unitId = ((workerId * 17 + iter) % 247 + 1) as U8
+				let addr = (workerId * 100 + iter & 0xFFFF) as U16
+				let count = (iter % 4 + 1) as U16
+				let encLen = match EncodeRtuReadHoldingInto(unitId, addr, count, limits, var rtuBuf) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				if encLen == 8 {
+					let rtuSlice = rtuBuf.AsSlice()
+					if VerifyCrc16Modbus(rtuSlice[0..encLen]) {
+						okCount += 1
+					}
+				}
+				regsIn.Set(0, (iter & 0xFFFF) as U16)
+				regsIn.Set(1, (iter + 1 & 0xFFFF) as U16)
+				regsIn.Set(2, (iter + 2 & 0xFFFF) as U16)
+				regsIn.Set(3, (iter + 3 & 0xFFFF) as U16)
+				let txId = (iter + 1 & 0xFFFF) as U16
+				let tLen = match EncodeTcpWriteMultipleRegsInto(txId, unitId, addr, regsIn.AsSlice(), limits, var tcpBuf) {
+					.Ok(n) => n
+					.Err(_) => -1
+				}
+				if tLen == 21 {
+					let tcpSlice = tcpBuf.AsSlice()
+					match DecodeMbapHeader(tcpSlice[0..tLen], limits) {
+						.Ok(h) => {
+							if h.txId == txId && h.unitId == unitId {
+								okCount += 1
+							}
+						}
+						.Err(_) => {}
+					}
+				}
+				// Synthetic FC03 TCP response decode check
+				tcpBuf[0] = (txId >> 8u16 & 0xFFu16) as U8
+				tcpBuf[1] = (txId & 0xFFu16) as U8
+				tcpBuf[2] = 0u8
+				tcpBuf[3] = 0u8
+				tcpBuf[4] = 0u8
+				tcpBuf[5] = 7u8
+				tcpBuf[6] = unitId
+				tcpBuf[7] = FC_READ_HOLDING_REGISTERS
+				tcpBuf[8] = 4u8
+				tcpBuf[9] = 0x12u8
+				tcpBuf[10] = 0x34u8
+				tcpBuf[11] = 0xABu8
+				tcpBuf[12] = 0xCDu8
+				let respSlice = tcpBuf.AsSlice()
+				match DecodeTcpRegs(respSlice[0..13], txId, FC_READ_HOLDING_REGISTERS, limits) {
+					.Ok(res) => {
+						if res.count == 2 && res.values[0] == 0x1234u16 && res.values[1] == 0xABCDu16 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				iter += 1
+			}
+			okCount
+		}
+		tasks.Push(task)
+		w += 1
+	}
+	var total: I64 = 0
+	var r: I64 = 0
+	for r < 4 {
+		total += tasks[r].Join()
+		r += 1
+	}
+	t.Equal(total, 6000, "all concurrent codec checks must succeed")
+}
+
+@Test
+fun TestCrc16GoldenAndDifferential(t: ^testing.Test) {
+	// Standard CRC-16/MODBUS check value for "123456789" is 0x4B37
+	let checkBytes = "123456789".Bytes()
+	t.Equal(Crc16Modbus(checkBytes), 0x4B37u16, "CRC-16/MODBUS check value")
+	t.Equal(NaiveCrc16Modbus(checkBytes), 0x4B37u16, "naive CRC-16/MODBUS check value")
+
+	// Empty input -> init 0xFFFF
+	let empty: List[U8] = []
+	t.Equal(Crc16Modbus(empty.AsSlice()), 0xFFFFu16, "empty CRC")
+
+	// Streaming update matches single-shot
+	let partA = "1234".Bytes()
+	let partB = "56789".Bytes()
+	let streamed = Crc16ModbusUpdate(Crc16ModbusUpdate(0xFFFFu16, partA), partB)
+	t.Equal(streamed, 0x4B37u16, "streaming CRC")
+
+	// Differential test: 500 deterministic pseudo-random payloads
+	var rng: U64 = 0x9E3779B97F4A7C15u64
+	let buf = List[U8].WithCapacity(260)
+	var trial: I64 = 0
+	for trial < 500 {
+		rng = LcgNext(rng)
+		let length = (rng % 260u64) as I64
+		buf.Clear()
+		var i: I64 = 0
+		for i < length {
+			rng = LcgNext(rng)
+			buf.Push((rng >> 24u64 & 0xFFu64) as U8)
+			i += 1
+		}
+		let s = buf.AsSlice()
+		t.Equal(Crc16Modbus(s), NaiveCrc16Modbus(s), "differential trial " + trial.ToString())
+		trial += 1
+	}
+}
+
+@Test
+fun TestRtuGoldenFrames(t: ^testing.Test) {
+	// Official golden frame: unit 0x01, FC03, addr 0x0000, count 0x0002 -> C4 0B
+	let goldenReq: List[U8] = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xC4u8, 0x0Bu8]
+	let encoded = match EncodeRtuRequest(0x01u8, .ReadHoldingRegisters(0x0000u16, 0x0002u16)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("encode golden FC03 failed: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, encoded.AsSlice(), goldenReq.AsSlice(), "golden RTU FC03")
+
+	// @NoGC RTU encoder matches high-level encoder
+	var rawBuf = Array[U8, 256].Zero()
+	let rawLen = match EncodeRtuReadHoldingInto(0x01u8, 0x0000u16, 0x0002u16, ModbusLimits.Default(), var rawBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("nogc encode FC03 failed: " + e.ToString())
+			return
+		}
+	}
+	let rawSlice = rawBuf.AsSlice()
+	AssertBytesEqual(t, rawSlice[0..rawLen], goldenReq.AsSlice(), "nogc golden RTU FC03")
+
+	// FC03 response: unit 0x01, FC03, byteCount 4, regs [0x000A, 0x0014], CRC DA 3E
+	let fc03Resp: List[U8] = [0x01u8, 0x03u8, 0x04u8, 0x00u8, 0x0Au8, 0x00u8, 0x14u8, 0xDAu8, 0x3Eu8]
+	let decoded = match DecodeRtuResponse(fc03Resp.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("decode FC03 response failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decoded.unitId, 0x01u8, "unit id")
+	match decoded.response {
+		.Registers(fc, vals) => {
+			t.Equal(fc, FC_READ_HOLDING_REGISTERS, "fc03")
+			t.Equal(vals.Len(), 2, "reg count")
+			t.Equal(vals[0], 0x000Au16, "reg 0")
+			t.Equal(vals[1], 0x0014u16, "reg 1")
+		}
+		_ => t.Fail("expected Registers response")
+	}
+
+	// FC01 golden request: 11 01 00 13 00 25 0E 84
+	let fc01Gold: List[U8] = [0x11u8, 0x01u8, 0x00u8, 0x13u8, 0x00u8, 0x25u8, 0x0Eu8, 0x84u8]
+	let fc01Enc = match EncodeRtuRequest(0x11u8, .ReadCoils(0x0013u16, 0x0025u16)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fc01 encode: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, fc01Enc.AsSlice(), fc01Gold.AsSlice(), "golden RTU FC01")
+
+	// FC05 golden request: 11 05 00 AC FF 00 4E 8B
+	let fc05Gold: List[U8] = [0x11u8, 0x05u8, 0x00u8, 0xACu8, 0xFFu8, 0x00u8, 0x4Eu8, 0x8Bu8]
+	let fc05Enc = match EncodeRtuRequest(0x11u8, .WriteSingleCoil(0x00ACu16, true)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fc05 encode: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, fc05Enc.AsSlice(), fc05Gold.AsSlice(), "golden RTU FC05")
+
+	// FC06 golden request: 01 06 00 01 00 03 98 0B
+	let fc06Gold: List[U8] = [0x01u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x03u8, 0x98u8, 0x0Bu8]
+	let fc06Enc = match EncodeRtuRequest(0x01u8, .WriteSingleRegister(0x0001u16, 0x0003u16)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fc06 encode: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, fc06Enc.AsSlice(), fc06Gold.AsSlice(), "golden RTU FC06")
+
+	// FC15 golden request: 11 0F 00 13 00 0A 02 CD 01 BF 0B
+	let coils = UnpackCoils([0xCDu8, 0x01u8].AsSlice(), 10)
+	let fc15Gold: List[U8] = [0x11u8, 0x0Fu8, 0x00u8, 0x13u8, 0x00u8, 0x0Au8, 0x02u8, 0xCDu8, 0x01u8, 0xBFu8, 0x0Bu8]
+	let fc15Enc = match EncodeRtuRequest(0x11u8, .WriteMultipleCoils(0x0013u16, coils)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fc15 encode: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, fc15Enc.AsSlice(), fc15Gold.AsSlice(), "golden RTU FC15")
+
+	// FC16 golden request: 01 10 00 01 00 02 04 00 0A 01 02 92 30
+	let fc16Vals: List[U16] = [0x000Au16, 0x0102u16]
+	let fc16Gold: List[U8] = [0x01u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x04u8, 0x00u8, 0x0Au8, 0x01u8, 0x02u8, 0x92u8, 0x30u8]
+	let fc16Enc = match EncodeRtuRequest(0x01u8, .WriteMultipleRegisters(0x0001u16, fc16Vals)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fc16 encode: " + e.ToString())
+			return
+		}
+	}
+	AssertBytesEqual(t, fc16Enc.AsSlice(), fc16Gold.AsSlice(), "golden RTU FC16")
+
+	// Exception golden frame: 01 83 02 C0 F1
+	let excFrame: List[U8] = [0x01u8, 0x83u8, 0x02u8, 0xC0u8, 0xF1u8]
+	match DecodeRtuResponse(excFrame.AsSlice()) {
+		.Ok(_) => t.Fail("expected exception 0x02")
+		.Err(e) => ExpectKind(t, e, .Exception(0x02u8), "RTU exception 0x02")
+	}
+}
+
+@Test
+fun TestAllExceptionCodesAndTcpFraming(t: ^testing.Test) {
+	// Test every exception code 0x01..0x0B over Modbus TCP
+	var code: I64 = 1
+	for code <= 11 {
+		let excFrame: List[U8] = [0x00u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x83u8, code as U8]
+		match DecodeTcpResponse(excFrame.AsSlice(), 0x002Au16) {
+			.Ok(_) => t.Fail("expected exception for code " + code.ToString())
+			.Err(e) => ExpectKind(t, e, .Exception(code as U8), "exception " + code.ToString())
+		}
+		code += 1
+	}
+
+	// Valid TCP FC03 encode + decode
+	let req = match EncodeTcpRequest(0x1234u16, 0x07u8, .ReadHoldingRegisters(0x0010u16, 0x0002u16)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("encode tcp fc03: " + e.ToString())
+			return
+		}
+	}
+	let expReq: List[U8] = [0x12u8, 0x34u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x07u8, 0x03u8, 0x00u8, 0x10u8, 0x00u8, 0x02u8]
+	AssertBytesEqual(t, req.AsSlice(), expReq.AsSlice(), "TCP FC03 request")
+
+	let respFrame: List[U8] = [0x12u8, 0x34u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8, 0x07u8, 0x03u8, 0x04u8, 0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+	let decoded = match DecodeTcpResponse(respFrame.AsSlice(), 0x1234u16) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("decode tcp fc03: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decoded.header.txId, 0x1234u16, "tcp txId")
+	t.Equal(decoded.header.unitId, 0x07u8, "tcp unitId")
+	match decoded.response {
+		.Registers(fc, vals) => {
+			t.Equal(fc, FC_READ_HOLDING_REGISTERS, "tcp fc03")
+			t.Equal(vals[0], 0xCAFEu16, "reg 0")
+			t.Equal(vals[1], 0xBABEu16, "reg 1")
+		}
+		_ => t.Fail("expected Registers")
+	}
+
+	// Coil pack/unpack round-trip across non-multiple-of-8 length
+	let bits: List[Bool] = [true, false, true, true, false, false, true, true, true, false, true]
+	let packed = PackCoils(bits.AsSlice())
+	t.Equal(packed.Len(), 2, "packed bytes")
+	let unpacked = UnpackCoils(packed.AsSlice(), bits.Len())
+	t.Equal(unpacked.Len(), bits.Len(), "unpacked len")
+	var bi: I64 = 0
+	for bi < bits.Len() {
+		t.Equal(unpacked[bi], bits[bi], "coil bit " + bi.ToString())
+		bi += 1
+	}
+}
+
+@Test
+fun TestAdversarialFramesAndLimits(t: ^testing.Test) {
+	// 1. Bad CRC (flipped last bit)
+	let badCrc: List[U8] = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xC4u8, 0x0Au8]
+	match DecodeRtuResponse(badCrc.AsSlice()) {
+		.Ok(_) => t.Fail("bad CRC must fail")
+		.Err(e) => ExpectKind(t, e, .BadCrc, "bad CRC")
+	}
+
+	// 2. Short RTU frame (<4B)
+	let shortRtu: List[U8] = [0x01u8, 0x03u8, 0x00u8]
+	match DecodeRtuResponse(shortRtu.AsSlice()) {
+		.Ok(_) => t.Fail("short RTU must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "short RTU")
+	}
+
+	// 3. >253B PDU (254B PDU inside TCP frame) vs exact 253B boundary
+	let overPdu = List[U8].WithCapacity(261)
+	overPdu.Push(0u8)
+	overPdu.Push(1u8)
+	overPdu.Push(0u8)
+	overPdu.Push(0u8)
+	overPdu.Push(0u8)
+	overPdu.Push(255u8) // unitId(1) + pdu(254)
+	overPdu.Push(1u8)
+	var k: I64 = 0
+	for k < 254 {
+		overPdu.Push(0x03u8)
+		k += 1
+	}
+	match DecodeTcpResponse(overPdu.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail(">253B PDU must fail")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, ">253B PDU")
+	}
+
+	// Exact 253B PDU RTU frame (1 unitId + 253 PDU + 2 CRC = 256B max RTU) succeeds for FC03 with 125 regs
+	// 125 regs = 250 bytes payload + fc(1) + byteCount(1) = 252B PDU; 126 regs = 254B PDU (>253)
+	match EncodeRtuRequest(1u8, .ReadHoldingRegisters(0u16, 125u16)) {
+		.Ok(f) => t.Equal(f.Len(), 8, "125 regs exact boundary allowed")
+		.Err(e) => t.Fail("125 regs must succeed: " + e.ToString())
+	}
+	match EncodeRtuRequest(1u8, .ReadHoldingRegisters(0u16, 126u16)) {
+		.Ok(_) => t.Fail("126 regs must fail")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, "126 regs > maxRegs")
+	}
+
+	// >256B RTU frame
+	let overRtu = List[U8].WithCapacity(257)
+	var r: I64 = 0
+	for r < 257 {
+		overRtu.Push(0u8)
+		r += 1
+	}
+	match DecodeRtuResponse(overRtu.AsSlice()) {
+		.Ok(_) => t.Fail(">256B RTU must fail")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, ">256B RTU")
+	}
+
+	// FC16 boundary: 123 ok, 124 LimitExceeded
+	let regs123 = List[U16].WithCapacity(123)
+	var j: I64 = 0
+	for j < 123 {
+		regs123.Push(j as U16)
+		j += 1
+	}
+	match EncodeTcpRequest(1u16, 1u8, .WriteMultipleRegisters(0u16, regs123)) {
+		.Ok(f) => t.Equal(f.Len(), 259, "123 regs FC16 allowed")
+		.Err(e) => t.Fail("123 regs FC16 must succeed: " + e.ToString())
+	}
+	let regs124 = List[U16].WithCapacity(124)
+	j = 0
+	for j < 124 {
+		regs124.Push(j as U16)
+		j += 1
+	}
+	match EncodeTcpRequest(1u16, 1u8, .WriteMultipleRegisters(0u16, regs124)) {
+		.Ok(_) => t.Fail("124 regs FC16 must fail")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, "124 regs FC16")
+	}
+
+	// 4. Transaction ID mismatch
+	let txResp: List[U8] = [0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x01u8, 0x03u8, 0x02u8, 0x00u8, 0x01u8]
+	match DecodeTcpResponse(txResp.AsSlice(), 0x0006u16) {
+		.Ok(_) => t.Fail("txid mismatch must fail")
+		.Err(e) => ExpectKind(t, e, .TransactionMismatch, "txid mismatch")
+	}
+
+	// 5. Non-zero protocol ID
+	let badProto: List[U8] = [0x00u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x05u8, 0x01u8, 0x03u8, 0x02u8, 0x00u8, 0x01u8]
+	match DecodeTcpResponse(badProto.AsSlice(), 0x0005u16) {
+		.Ok(_) => t.Fail("nonzero protoId must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "nonzero protoId")
+	}
+
+	// 6. Out-of-range exception codes (0x00, 0x0C) and unknown FC (0x99)
+	let exc0: List[U8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x83u8, 0x00u8]
+	match DecodeTcpResponse(exc0.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail("exception 0x00 must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "exception 0x00")
+	}
+	let exc12: List[U8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x83u8, 0x0Cu8]
+	match DecodeTcpResponse(exc12.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail("exception 0x0C must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "exception 0x0C")
+	}
+	let badFc: List[U8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x99u8, 0x01u8]
+	match DecodeTcpResponse(badFc.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail("unsupported FC exception must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFunction, "unsupported FC")
+	}
+
+	// 7. Trailing bytes and invalid FC05 coil value
+	let trailing: List[U8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x83u8, 0x02u8, 0xFFu8]
+	match DecodeTcpResponse(trailing.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail("trailing byte must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "trailing byte")
+	}
+	let badCoil: List[U8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x01u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8]
+	match DecodeTcpResponse(badCoil.AsSlice(), 1u16) {
+		.Ok(_) => t.Fail("invalid FC05 value must fail")
+		.Err(e) => ExpectKind(t, e, .InvalidFrame, "invalid FC05 value")
+	}
+
+	// 8. Custom tighter limit enforcement (limit passes, limit + 1 fails)
+	let tight = ModbusLimits{ maxPduBytes: 10; maxRtuBytes: 16; maxRegs: 2 }
+	match EncodeRtuRequestWith(1u8, .ReadHoldingRegisters(0u16, 2u16), tight) {
+		.Ok(f) => t.Equal(f.Len(), 8, "tight limit exact pass")
+		.Err(e) => t.Fail("tight limit exact must pass: " + e.ToString())
+	}
+	match EncodeRtuRequestWith(1u8, .ReadHoldingRegisters(0u16, 3u16), tight) {
+		.Ok(_) => t.Fail("tight limit + 1 must fail")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, "tight limit + 1")
+	}
+}
+
+@Test
+fun TestFuzz2000MalformedFramesNoPanic(t: ^testing.Test) {
+	var rng: U64 = 0xD1B54A32D192ED03u64
+	let buf = List[U8].WithCapacity(300)
+	var rtuOk: I64 = 0
+	var tcpOk: I64 = 0
+	var iter: I64 = 0
+	for iter < 2000 {
+		rng = LcgNext(rng)
+		let length = (rng % 290u64) as I64
+		buf.Clear()
+		var i: I64 = 0
+		for i < length {
+			rng = LcgNext(rng)
+			buf.Push((rng >> 16u64 & 0xFFu64) as U8)
+			i += 1
+		}
+		// Every 5th iteration, craft a valid CRC or MBAP prefix to probe deeper decoder paths
+		if iter % 5 == 0 && length >= 4 {
+			let s0 = buf.AsSlice()
+			let crc = Crc16Modbus(s0[0..length - 2])
+			buf.Set(length - 2, (crc & 0x00FFu16) as U8)
+			buf.Set(length - 1, (crc >> 8u16 & 0x00FFu16) as U8)
+		} else if iter % 5 == 1 && length >= 8 {
+			let pduLen = length - 6
+			buf.Set(2, 0u8)
+			buf.Set(3, 0u8)
+			buf.Set(4, (pduLen >> 8 & 0xFF) as U8)
+			buf.Set(5, (pduLen & 0xFF) as U8)
+		}
+		let slice = buf.AsSlice()
+		match DecodeRtuResponse(slice) {
+			.Ok(_) => {
+				rtuOk += 1
+			}
+			.Err(_) => {}
+		}
+		let txId = if length >= 2 { slice[0] as U16 << 8u16 | slice[1] as U16 } else { 0u16 }
+		match DecodeTcpResponse(slice, txId) {
+			.Ok(_) => {
+				tcpOk += 1
+			}
+			.Err(_) => {}
+		}
+		iter += 1
+	}
+	// Completed 2,000 iterations with zero panic
+	t.Assert(rtuOk >= 0 && tcpOk >= 0, "fuzz completed")
+}

@@ -1,0 +1,284 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+import std.time
+
+fun WriteAllTest(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var sent: I64 = 0
+	for sent < data.Len() {
+		match stream.Write(data[sent..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				sent += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun ReadExactTest(var stream: net.TcpStream, var dst: List[U8], count: I64) -> Bool {
+	let target = dst.Len() + count
+	for dst.Len() < target {
+		match stream.Read(dst, target - dst.Len()) {
+			.Ok(n) => {
+				if n == 0 { return false }
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun BuildTcpReply(txId: U16, unitId: U8, pdu: Slice[U8]) -> List[U8] {
+	let fieldLen = (1 + pdu.Len()) as U16
+	let out = List[U8].WithCapacity(7 + pdu.Len())
+	out.Push((txId >> 8u16 & 0xFFu16) as U8)
+	out.Push((txId & 0xFFu16) as U8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push((fieldLen >> 8u16 & 0xFFu16) as U8)
+	out.Push((fieldLen & 0xFFu16) as U8)
+	out.Push(unitId)
+	var i: I64 = 0
+	for i < pdu.Len() {
+		out.Push(pdu[i])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestLoopbackTcpClientE2E(t: ^testing.Test) {
+	let bindAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var listener = match net.TcpListener.Listen(bindAddr) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen loopback failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+	t.Assert(port > 0u16, "ephemeral port assigned")
+
+	let serverTask = spawn {
+		var ok = false
+		match listener.Accept() {
+			.Ok(connVal) => {
+				var conn = connVal
+				conn.SetReadTimeout(time.Duration.FromMillis(2000))
+				conn.SetWriteTimeout(time.Duration.FromMillis(2000))
+				var holding = Array[U16, 16].Zero()
+				var coils = Array[Bool, 16].Zero()
+				holding[0] = 0x1111u16
+				holding[1] = 0x2222u16
+				coils[0] = true
+				coils[2] = true
+				var buf = List[U8].WithCapacity(260)
+				var handled: I64 = 0
+				ok = true
+				for handled < 9 {
+					buf.Clear()
+					if !ReadExactTest(var conn, var buf, 7) {
+						ok = false
+						break
+					}
+					let hdrSlice = buf.AsSlice()
+					let txId = hdrSlice[0] as U16 << 8u16 | hdrSlice[1] as U16
+					let fieldLen = (hdrSlice[4] as U16 << 8u16 | hdrSlice[5] as U16) as I64
+					let unitId = hdrSlice[6]
+					if !ReadExactTest(var conn, var buf, fieldLen - 1) {
+						ok = false
+						break
+					}
+					let full = buf.AsSlice()
+					let pdu = full[7..6 + fieldLen]
+					let fc = pdu[0]
+					let replyPdu = List[U8].WithCapacity(32)
+					if fc == FC_READ_COILS || fc == FC_READ_DISCRETE_INPUTS {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let cnt = (pdu[3] as U16 << 8u16 | pdu[4] as U16) as I64
+						let bits = List[Bool].WithCapacity(cnt)
+						var bi: I64 = 0
+						for bi < cnt {
+							bits.Push(coils[addr + bi])
+							bi += 1
+						}
+						let packed = PackCoils(bits.AsSlice())
+						replyPdu.Push(fc)
+						replyPdu.Push(packed.Len() as U8)
+						var pi: I64 = 0
+						for pi < packed.Len() {
+							replyPdu.Push(packed[pi])
+							pi += 1
+						}
+					} else if fc == FC_READ_HOLDING_REGISTERS || fc == FC_READ_INPUT_REGISTERS {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let cnt = (pdu[3] as U16 << 8u16 | pdu[4] as U16) as I64
+						if addr + cnt > 16 {
+							replyPdu.Push(fc | EXCEPTION_FLAG)
+							replyPdu.Push(0x02u8) // illegal data address
+						} else {
+							replyPdu.Push(fc)
+							replyPdu.Push((cnt * 2) as U8)
+							var ri: I64 = 0
+							for ri < cnt {
+								let v = holding[addr + ri]
+								replyPdu.Push((v >> 8u16 & 0xFFu16) as U8)
+								replyPdu.Push((v & 0xFFu16) as U8)
+								ri += 1
+							}
+						}
+					} else if fc == FC_WRITE_SINGLE_COIL {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let val = pdu[3] as U16 << 8u16 | pdu[4] as U16
+						coils[addr] = val == 0xFF00u16
+						var ei: I64 = 0
+						for ei < 5 {
+							replyPdu.Push(pdu[ei])
+							ei += 1
+						}
+					} else if fc == FC_WRITE_SINGLE_REGISTER {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let val = pdu[3] as U16 << 8u16 | pdu[4] as U16
+						holding[addr] = val
+						var ei: I64 = 0
+						for ei < 5 {
+							replyPdu.Push(pdu[ei])
+							ei += 1
+						}
+					} else if fc == FC_WRITE_MULTIPLE_COILS {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let cnt = (pdu[3] as U16 << 8u16 | pdu[4] as U16) as I64
+						let bits = UnpackCoils(pdu[6..pdu.Len()], cnt)
+						var bi: I64 = 0
+						for bi < cnt {
+							coils[addr + bi] = bits[bi]
+							bi += 1
+						}
+						var ei: I64 = 0
+						for ei < 5 {
+							replyPdu.Push(pdu[ei])
+							ei += 1
+						}
+					} else if fc == FC_WRITE_MULTIPLE_REGISTERS {
+						let addr = (pdu[1] as U16 << 8u16 | pdu[2] as U16) as I64
+						let cnt = (pdu[3] as U16 << 8u16 | pdu[4] as U16) as I64
+						var ri: I64 = 0
+						for ri < cnt {
+							let v = pdu[6 + ri * 2] as U16 << 8u16 | pdu[7 + ri * 2] as U16
+							holding[addr + ri] = v
+							ri += 1
+						}
+						var ei: I64 = 0
+						for ei < 5 {
+							replyPdu.Push(pdu[ei])
+							ei += 1
+						}
+					}
+					let reply = BuildTcpReply(txId, unitId, replyPdu.AsSlice())
+					if !WriteAllTest(var conn, reply.AsSlice()) {
+						ok = false
+						break
+					}
+					handled += 1
+				}
+				conn.Close()
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		ok
+	}
+
+	var client = match ModbusTcpClient.Connect("127.0.0.1", port, 1000) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 1. FC03 read initial holding registers
+	match client.ReadHoldingRegisters(1u8, 0u16, 2u16) {
+		.Ok(vals) => {
+			t.Equal(vals.Len(), 2, "fc03 len")
+			t.Equal(vals[0], 0x1111u16, "fc03 reg0")
+			t.Equal(vals[1], 0x2222u16, "fc03 reg1")
+		}
+		.Err(e) => t.Fail("fc03 failed: " + e.ToString())
+	}
+
+	// 2. FC06 write single register
+	match client.WriteSingleRegister(1u8, 2u16, 0xBEEFu16) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("fc06 failed: " + e.ToString())
+	}
+
+	// 3. FC16 write multiple registers
+	let multiRegs: List[U16] = [0x0102u16, 0x0304u16, 0x0506u16]
+	match client.WriteMultipleRegisters(1u8, 3u16, multiRegs.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("fc16 failed: " + e.ToString())
+	}
+
+	// 4. FC04 read input registers (verify FC06 + FC16 writes)
+	match client.ReadInputRegisters(1u8, 2u16, 4u16) {
+		.Ok(vals) => {
+			t.Equal(vals.Len(), 4, "fc04 len")
+			t.Equal(vals[0], 0xBEEFu16, "fc04 reg2")
+			t.Equal(vals[1], 0x0102u16, "fc04 reg3")
+			t.Equal(vals[2], 0x0304u16, "fc04 reg4")
+			t.Equal(vals[3], 0x0506u16, "fc04 reg5")
+		}
+		.Err(e) => t.Fail("fc04 failed: " + e.ToString())
+	}
+
+	// 5. FC05 write single coil
+	match client.WriteSingleCoil(1u8, 1u16, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("fc05 failed: " + e.ToString())
+	}
+
+	// 6. FC15 write multiple coils
+	let multiCoils: List[Bool] = [true, false, true, true]
+	match client.WriteMultipleCoils(1u8, 4u16, multiCoils.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("fc15 failed: " + e.ToString())
+	}
+
+	// 7. FC01 read coils
+	match client.ReadCoils(1u8, 0u16, 8u16) {
+		.Ok(bits) => {
+			t.Equal(bits.Len(), 8, "fc01 len")
+			t.Assert(bits[0] && bits[1] && bits[2] && !bits[3], "fc01 bits 0..3")
+			t.Assert(bits[4] && !bits[5] && bits[6] && bits[7], "fc01 bits 4..7")
+		}
+		.Err(e) => t.Fail("fc01 failed: " + e.ToString())
+	}
+
+	// 8. FC02 read discrete inputs
+	match client.ReadDiscreteInputs(1u8, 0u16, 4u16) {
+		.Ok(bits) => {
+			t.Equal(bits.Len(), 4, "fc02 len")
+			t.Assert(bits[0] && bits[1] && bits[2] && !bits[3], "fc02 bits 0..3")
+		}
+		.Err(e) => t.Fail("fc02 failed: " + e.ToString())
+	}
+
+	// 9. Exception 0x02 (out-of-range holding register read)
+	match client.ReadHoldingRegisters(1u8, 14u16, 4u16) {
+		.Ok(_) => t.Fail("expected exception 0x02")
+		.Err(e) => t.Equal(e.kind, .Exception(0x02u8), "e2e exception 0x02")
+	}
+
+	// Idempotent close
+	client.Close()
+	client.Close()
+	let srvOk = serverTask.Join()
+	listener.Close()
+	t.Assert(srvOk, "loopback mock server handled all 9 requests cleanly")
+}
