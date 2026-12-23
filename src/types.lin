@@ -1,5 +1,7 @@
 //! High-level Modbus request/response types and coil bit-packing helpers.
 
+@file:When(BuildTarget.HAS_GC)
+
 /// High-level Modbus request PDU for FC01-FC06 and FC15-FC16.
 pub enum ModbusRequest {
 	ReadCoils(U16, U16)

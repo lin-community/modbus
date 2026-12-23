@@ -1,6 +1,6 @@
 //! Thin Modbus TCP client built on top of the Sans-IO framing core (`std.net`).
 
-@file:When(BuildTarget.HAS_NET)
+@file:When(BuildTarget.HAS_GC && BuildTarget.HAS_NET)
 
 import std.io
 import std.net

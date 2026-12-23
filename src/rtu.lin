@@ -1,11 +1,5 @@
 //! Sans-IO Modbus RTU framing (unit ID + PDU + CRC-16/MODBUS little-endian).
 
-/// Decoded Modbus RTU response frame.
-pub struct RtuResponse {
-	pub unitId: U8
-	pub response: ModbusResponse
-}
-
 /// Zero-allocation `@NoGC` encoder for RTU FC03 Read Holding Registers into `out`.
 @NoGC
 pub fun EncodeRtuReadHoldingInto(unitId: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8, 256]) -> I64 ! ModbusErrorKind {
@@ -72,64 +66,72 @@ pub fun DecodeRtuRegs(frame: Slice[U8], expectedUnitId: U8, expectedFc: U8, limi
 	DecodePduRegisters(pdu, expectedFc, limits)
 }
 
-/// Encodes a Modbus RTU request frame with default `ModbusLimits`.
-pub fun EncodeRtuRequest(unitId: U8, req: ModbusRequest) -> List[U8] ! ModbusError {
-	EncodeRtuRequestWith(unitId, req, ModbusLimits.Default())
-}
+@When(BuildTarget.HAS_GC) {
+	/// Decoded Modbus RTU response frame.
+	pub struct RtuResponse {
+		pub unitId: U8
+		pub response: ModbusResponse
+	}
 
-/// Encodes a Modbus RTU request frame enforcing `limits`.
-pub fun EncodeRtuRequestWith(unitId: U8, req: ModbusRequest, limits: ModbusLimits) -> List[U8] ! ModbusError {
-	if !limits.Validate() {
-		return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+	/// Encodes a Modbus RTU request frame with default `ModbusLimits`.
+	pub fun EncodeRtuRequest(unitId: U8, req: ModbusRequest) -> List[U8] ! ModbusError {
+		EncodeRtuRequestWith(unitId, req, ModbusLimits.Default())
 	}
-	var buf = Array[U8, 256].Zero()
-	buf[0] = unitId
-	let pduLen = match EncodeRequestPduToArray(req, limits, var buf, 1) {
-		.Ok(n) => n
-		.Err(e) => return .Err(ErrorFromKind(e))
-	}
-	let totalLen = 1 + pduLen + 2
-	if totalLen > limits.maxRtuBytes {
-		return .Err(NewModbusError(.LimitExceeded, "rtu frame exceeds maxRtuBytes"))
-	}
-	let slice = buf.AsSlice()
-	let crc = Crc16Modbus(slice[0..1 + pduLen])
-	buf[1 + pduLen] = (crc & 0x00FFu16) as U8
-	buf[2 + pduLen] = (crc >> 8u16 & 0x00FFu16) as U8
-	let out = List[U8].WithCapacity(totalLen)
-	var i: I64 = 0
-	for i < totalLen {
-		out.Push(buf[i])
-		i += 1
-	}
-	.Ok(out)
-}
 
-/// Decodes and CRC-verifies a Modbus RTU response frame using default `ModbusLimits`.
-pub fun DecodeRtuResponse(frame: Slice[U8]) -> RtuResponse ! ModbusError {
-	DecodeRtuResponseWith(frame, ModbusLimits.Default())
-}
+	/// Encodes a Modbus RTU request frame enforcing `limits`.
+	pub fun EncodeRtuRequestWith(unitId: U8, req: ModbusRequest, limits: ModbusLimits) -> List[U8] ! ModbusError {
+		if !limits.Validate() {
+			return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+		}
+		var buf = Array[U8, 256].Zero()
+		buf[0] = unitId
+		let pduLen = match EncodeRequestPduToArray(req, limits, var buf, 1) {
+			.Ok(n) => n
+			.Err(e) => return .Err(ErrorFromKind(e))
+		}
+		let totalLen = 1 + pduLen + 2
+		if totalLen > limits.maxRtuBytes {
+			return .Err(NewModbusError(.LimitExceeded, "rtu frame exceeds maxRtuBytes"))
+		}
+		let slice = buf.AsSlice()
+		let crc = Crc16Modbus(slice[0..1 + pduLen])
+		buf[1 + pduLen] = (crc & 0x00FFu16) as U8
+		buf[2 + pduLen] = (crc >> 8u16 & 0x00FFu16) as U8
+		let out = List[U8].WithCapacity(totalLen)
+		var i: I64 = 0
+		for i < totalLen {
+			out.Push(buf[i])
+			i += 1
+		}
+		.Ok(out)
+	}
 
-/// Decodes and CRC-verifies a Modbus RTU response frame enforcing `limits`.
-pub fun DecodeRtuResponseWith(frame: Slice[U8], limits: ModbusLimits) -> RtuResponse ! ModbusError {
-	if !limits.Validate() {
-		return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+	/// Decodes and CRC-verifies a Modbus RTU response frame using default `ModbusLimits`.
+	pub fun DecodeRtuResponse(frame: Slice[U8]) -> RtuResponse ! ModbusError {
+		DecodeRtuResponseWith(frame, ModbusLimits.Default())
 	}
-	let n = frame.Len()
-	if n < 4 {
-		return .Err(NewModbusError(.InvalidFrame, "rtu frame shorter than 4 bytes"))
+
+	/// Decodes and CRC-verifies a Modbus RTU response frame enforcing `limits`.
+	pub fun DecodeRtuResponseWith(frame: Slice[U8], limits: ModbusLimits) -> RtuResponse ! ModbusError {
+		if !limits.Validate() {
+			return .Err(NewModbusError(.LimitExceeded, "invalid modbus limits"))
+		}
+		let n = frame.Len()
+		if n < 4 {
+			return .Err(NewModbusError(.InvalidFrame, "rtu frame shorter than 4 bytes"))
+		}
+		if n > limits.maxRtuBytes {
+			return .Err(NewModbusError(.LimitExceeded, "rtu frame exceeds maxRtuBytes"))
+		}
+		if !VerifyCrc16Modbus(frame) {
+			return .Err(NewModbusError(.BadCrc, "rtu crc-16 mismatch"))
+		}
+		let unitId = frame[0]
+		let pdu = frame[1..n - 2]
+		let resp = match DecodeResponsePdu(pdu, limits) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		.Ok(RtuResponse{ unitId: unitId; response: resp })
 	}
-	if n > limits.maxRtuBytes {
-		return .Err(NewModbusError(.LimitExceeded, "rtu frame exceeds maxRtuBytes"))
-	}
-	if !VerifyCrc16Modbus(frame) {
-		return .Err(NewModbusError(.BadCrc, "rtu crc-16 mismatch"))
-	}
-	let unitId = frame[0]
-	let pdu = frame[1..n - 2]
-	let resp = match DecodeResponsePdu(pdu, limits) {
-		.Ok(r) => r
-		.Err(e) => return .Err(e)
-	}
-	.Ok(RtuResponse{ unitId: unitId; response: resp })
 }

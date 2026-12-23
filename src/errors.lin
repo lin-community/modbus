@@ -56,7 +56,7 @@ pub fun ModbusExceptionName(code: U8) -> String {
 	}
 }
 
-def ModbusErrorKind: Eq, ToString {
+def ModbusErrorKind: Eq {
 	pub fun Eq(self, other: ModbusErrorKind) -> Bool {
 		match self {
 			.BadCrc => match other {
@@ -93,25 +93,6 @@ def ModbusErrorKind: Eq, ToString {
 			}
 		}
 	}
-
-	pub fun ToString(self) -> String {
-		match self {
-			.BadCrc => "bad crc"
-			.InvalidFrame => "invalid frame"
-			.InvalidFunction => "invalid function"
-			.Exception(code) => "modbus exception " + (code as I64).ToString() + " (" + ModbusExceptionName(code) + ")"
-			.TransactionMismatch => "transaction mismatch"
-			.LimitExceeded => "limit exceeded"
-			.Timeout => "timeout"
-			.Io => "io error"
-		}
-	}
-}
-
-def ModbusError: ToString {
-	pub fun ToString(self) -> String {
-		self.kind.ToString() + ": " + self.message
-	}
 }
 
 /// Constructs a `ModbusError` with an explicit kind and message.
@@ -119,6 +100,29 @@ pub fun NewModbusError(kind: ModbusErrorKind, message: String) -> ModbusError {
 	ModbusError{ kind: kind; message: message }
 }
 
-fun ErrorFromKind(kind: ModbusErrorKind) -> ModbusError {
-	ModbusError{ kind: kind; message: kind.ToString() }
+@When(BuildTarget.HAS_GC) {
+	def ModbusErrorKind: ToString {
+		pub fun ToString(self) -> String {
+			match self {
+				.BadCrc => "bad crc"
+				.InvalidFrame => "invalid frame"
+				.InvalidFunction => "invalid function"
+				.Exception(code) => "modbus exception " + (code as I64).ToString() + " (" + ModbusExceptionName(code) + ")"
+				.TransactionMismatch => "transaction mismatch"
+				.LimitExceeded => "limit exceeded"
+				.Timeout => "timeout"
+				.Io => "io error"
+			}
+		}
+	}
+
+	def ModbusError: ToString {
+		pub fun ToString(self) -> String {
+			self.kind.ToString() + ": " + self.message
+		}
+	}
+
+	fun ErrorFromKind(kind: ModbusErrorKind) -> ModbusError {
+		ModbusError{ kind: kind; message: kind.ToString() }
+	}
 }
