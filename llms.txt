@@ -1,0 +1,97 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Zero-allocation CRC-16/MODBUS (`@NoGC`) using a `.rodata` `Slice[U16]` table.
+- `pub fun Crc16ModbusUpdate(initial: U16, data: Slice[U8]) -> U16` — Updates a running CRC-16/MODBUS state with `data`.
+- `pub fun Crc16Modbus(data: Slice[U8]) -> U16` — Computes the CRC-16/MODBUS checksum over `data`.
+- `pub fun VerifyCrc16Modbus(frame: Slice[U8]) -> Bool` — Verifies that `frame` (at least 4 bytes: addr + fc + crcLo + crcHi) ends with a valid CRC-16/MODBUS.
+- `pub enum ModbusErrorKind { BadCrc InvalidFrame InvalidFunction Exception(U8) TransactionMismatch LimitExceeded Timeout Io }` — Structured classification for Modbus protocol, framing, and transport errors.
+- `pub struct ModbusError { pub kind: ModbusErrorKind pub message: String }` — Structured error returned by Modbus codecs and `ModbusTcpClient`.
+- `pub struct ModbusLimits { pub maxPduBytes: I64 pub maxRtuBytes: I64 pub maxRegs: I64 }` — Pre-allocation bounds enforced before decoding frames or allocating buffers.
+- `pub fun ModbusLimits.Default() -> ModbusLimits` — Returns standard Modbus Application Protocol V1.1b3 limits.
+- `pub fun ModbusLimits.Validate(self) -> Bool` — Returns true when all configured limits are strictly positive and consistent.
+- `pub fun ModbusExceptionName(code: U8) -> String` — Returns the canonical name for a Modbus exception code (`0x01..0x0B`).
+- `pub fun ModbusErrorKind.Eq(self, other: ModbusErrorKind) -> Bool`
+- `pub fun NewModbusError(kind: ModbusErrorKind, message: String) -> ModbusError` — Constructs a `ModbusError` with an explicit kind and message.
+- `pub fun ModbusErrorKind.ToString(self) -> String`
+- `pub fun ModbusError.ToString(self) -> String`
+- `pub const FC_READ_COILS: U8` — Read Coils (FC01).
+- `pub const FC_READ_DISCRETE_INPUTS: U8` — Read Discrete Inputs (FC02).
+- `pub const FC_READ_HOLDING_REGISTERS: U8` — Read Holding Registers (FC03).
+- `pub const FC_READ_INPUT_REGISTERS: U8` — Read Input Registers (FC04).
+- `pub const FC_WRITE_SINGLE_COIL: U8` — Write Single Coil (FC05).
+- `pub const FC_WRITE_SINGLE_REGISTER: U8` — Write Single Register (FC06).
+- `pub const FC_WRITE_MULTIPLE_COILS: U8` — Write Multiple Coils (FC15 / 0x0F).
+- `pub const FC_WRITE_MULTIPLE_REGISTERS: U8` — Write Multiple Registers (FC16 / 0x10).
+- `pub const EXCEPTION_FLAG: U8` — High-bit flag marking a Modbus exception response (`fc | 0x80`).
+- `pub const MAX_READ_COILS: I64` — Maximum coils allowed in a single FC01/FC02 read request.
+- `pub const MAX_WRITE_COILS: I64` — Maximum coils allowed in a single FC15 write request.
+- `pub const MAX_WRITE_REGS: I64` — Maximum registers allowed in a single FC16 write request (PDU <= 253B).
+- `pub const MAX_COIL_BYTES: I64` — Maximum coil response payload bytes (`2000 / 8`).
+- `pub struct DecodedRegisters { pub count: I64 pub values: Array[U16,125] }` — Fixed-capacity zero-alloc register array returned by `@NoGC` decoders.
+- `pub struct DecodedCoils { pub byteCount: I64 pub data: Array[U8,250] }` — Fixed-capacity zero-alloc packed coil array returned by `@NoGC` decoders.
+- `pub struct WriteSingleAck { pub fc: U8 pub addr: U16 pub value: U16 }` — Decoded echo acknowledgement for FC05 or FC06.
+- `pub struct WriteMultipleAck { pub fc: U8 pub addr: U16 pub quantity: U16 }` — Decoded echo acknowledgement for FC15 or FC16.
+- `pub fun IsSupportedFunction(fc: U8) -> Bool` — Returns true if `fc` is one of FC01-FC06 or FC15-FC16.
+- `pub fun EncodePduReadCoilsInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC01 Read Coils request PDU into `out[offset..]`.
+- `pub fun EncodePduReadDiscreteInputsInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC02 Read Discrete Inputs request PDU into `out[offset..]`.
+- `pub fun EncodePduReadHoldingRegistersInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC03 Read Holding Registers request PDU into `out[offset..]`.
+- `pub fun EncodePduReadInputRegistersInto(addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC04 Read Input Registers request PDU into `out[offset..]`.
+- `pub fun EncodePduWriteSingleCoilInto(addr: U16, on: Bool, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC05 Write Single Coil request PDU into `out[offset..]`.
+- `pub fun EncodePduWriteSingleRegisterInto(addr: U16, value: U16, limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC06 Write Single Register request PDU into `out[offset..]`.
+- `pub fun EncodePduWriteMultipleCoilsInto(addr: U16, coilCount: U16, packed: Slice[U8], limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC15 Write Multiple Coils request PDU into `out[offset..]`.
+- `pub fun EncodePduWriteMultipleRegistersInto(addr: U16, values: Slice[U16], limits: ModbusLimits, var out: Array[U8,256], offset: I64) -> Result[I64,ModbusErrorKind]` — Encodes an FC16 Write Multiple Registers request PDU into `out[offset..]`.
+- `pub fun ValidatePduHeader(pdu: Slice[U8], limits: ModbusLimits) -> Result[U8,ModbusErrorKind]` — Validates basic PDU length, exception flag (`0x01..0x0B`), and function code support.
+- `pub fun DecodePduRegisters(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> Result[DecodedRegisters,ModbusErrorKind]` — Decodes an FC03/FC04 register read response PDU without heap allocation.
+- `pub fun DecodePduCoils(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> Result[DecodedCoils,ModbusErrorKind]` — Decodes an FC01/FC02 coil/discrete-input response PDU without heap allocation.
+- `pub fun DecodePduWriteSingleAck(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> Result[WriteSingleAck,ModbusErrorKind]` — Decodes an FC05 or FC06 response PDU.
+- `pub fun DecodePduWriteMultipleAck(pdu: Slice[U8], expectedFc: U8, limits: ModbusLimits) -> Result[WriteMultipleAck,ModbusErrorKind]` — Decodes an FC15 or FC16 response PDU.
+- `pub fun EncodeRtuReadHoldingInto(unitId: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,256]) -> Result[I64,ModbusErrorKind]` — Zero-allocation `@NoGC` encoder for RTU FC03 Read Holding Registers into `out`.
+- `pub fun EncodeRtuWriteMultipleRegsInto(unitId: U8, addr: U16, values: Slice[U16], limits: ModbusLimits, var out: Array[U8,256]) -> Result[I64,ModbusErrorKind]` — Zero-allocation `@NoGC` encoder for RTU FC16 Write Multiple Registers into `out`.
+- `pub fun DecodeRtuRegs(frame: Slice[U8], expectedUnitId: U8, expectedFc: U8, limits: ModbusLimits) -> Result[DecodedRegisters,ModbusErrorKind]` — Zero-allocation `@NoGC` decoder for RTU FC03/FC04 register responses.
+- `pub struct RtuResponse { pub unitId: U8 pub response: ModbusResponse }` — Decoded Modbus RTU response frame.
+- `pub fun EncodeRtuRequest(unitId: U8, req: ModbusRequest) -> Result[List[U8],ModbusError]` [HAS_GC] — Encodes a Modbus RTU request frame with default `ModbusLimits`.
+- `pub fun EncodeRtuRequestWith(unitId: U8, req: ModbusRequest, limits: ModbusLimits) -> Result[List[U8],ModbusError]` [HAS_GC] — Encodes a Modbus RTU request frame enforcing `limits`.
+- `pub fun DecodeRtuResponse(frame: Slice[U8]) -> Result[RtuResponse,ModbusError]` [HAS_GC] — Decodes and CRC-verifies a Modbus RTU response frame using default `ModbusLimits`.
+- `pub fun DecodeRtuResponseWith(frame: Slice[U8], limits: ModbusLimits) -> Result[RtuResponse,ModbusError]` [HAS_GC] — Decodes and CRC-verifies a Modbus RTU response frame enforcing `limits`.
+- `pub struct ModbusTcpClient { /* private fields */ }` — Connected Modbus TCP client wrapping a `std.net.TcpStream`.
+- `pub fun ModbusTcpClient.Connect(host: String, port: U16, timeoutMs: I64) -> Result[ModbusTcpClient,ModbusError]` — Connects to a Modbus TCP endpoint with default `ModbusLimits`.
+- `pub fun ModbusTcpClient.ConnectWith(host: String, port: U16, timeoutMs: I64, limits: ModbusLimits) -> Result[ModbusTcpClient,ModbusError]` — Connects to a Modbus TCP endpoint with explicit `ModbusLimits`.
+- `pub fun ModbusTcpClient.ReadCoils(var self, unitId: U8, addr: U16, count: U16) -> Result[List[Bool],ModbusError]` — Reads `count` coils starting at `addr` (FC01).
+- `pub fun ModbusTcpClient.ReadDiscreteInputs(var self, unitId: U8, addr: U16, count: U16) -> Result[List[Bool],ModbusError]` — Reads `count` discrete inputs starting at `addr` (FC02).
+- `pub fun ModbusTcpClient.ReadHoldingRegisters(var self, unitId: U8, addr: U16, count: U16) -> Result[List[U16],ModbusError]` — Reads `count` holding registers starting at `addr` (FC03).
+- `pub fun ModbusTcpClient.ReadInputRegisters(var self, unitId: U8, addr: U16, count: U16) -> Result[List[U16],ModbusError]` — Reads `count` input registers starting at `addr` (FC04).
+- `pub fun ModbusTcpClient.WriteSingleCoil(var self, unitId: U8, addr: U16, value: Bool) -> Result[Unit,ModbusError]` — Writes a single coil at `addr` (FC05).
+- `pub fun ModbusTcpClient.WriteSingleRegister(var self, unitId: U8, addr: U16, value: U16) -> Result[Unit,ModbusError]` — Writes a single holding register at `addr` (FC06).
+- `pub fun ModbusTcpClient.WriteMultipleCoils(var self, unitId: U8, addr: U16, values: Slice[Bool]) -> Result[Unit,ModbusError]` — Writes multiple coils starting at `addr` (FC15).
+- `pub fun ModbusTcpClient.WriteMultipleRegisters(var self, unitId: U8, addr: U16, values: Slice[U16]) -> Result[Unit,ModbusError]` — Writes multiple holding registers starting at `addr` (FC16).
+- `pub fun ModbusTcpClient.Close(var self)` — Closes the underlying TCP connection (idempotent).
+- `pub const MBAP_HEADER_LEN: I64` — Length of a Modbus TCP MBAP header in bytes.
+- `pub struct MbapHeader { pub txId: U16 pub protocolId: U16 pub length: U16 pub unitId: U8 }` — Decoded 7-byte Modbus Application Protocol (MBAP) header.
+- `pub fun DecodeMbapHeader(data: Slice[U8], limits: ModbusLimits) -> Result[MbapHeader,ModbusErrorKind]` — Parses and validates a 7-byte MBAP header prefix without allocating.
+- `pub fun EncodeTcpReadHoldingInto(txId: U16, unitId: U8, addr: U16, count: U16, limits: ModbusLimits, var out: Array[U8,260]) -> Result[I64,ModbusErrorKind]` — Zero-allocation `@NoGC` encoder for TCP FC03 Read Holding Registers into `out`.
+- `pub fun EncodeTcpWriteMultipleRegsInto(txId: U16, unitId: U8, addr: U16, values: Slice[U16], limits: ModbusLimits, var out: Array[U8,260]) -> Result[I64,ModbusErrorKind]` — Zero-allocation `@NoGC` encoder for TCP FC16 Write Multiple Registers into `out`.
+- `pub fun DecodeTcpRegs(frame: Slice[U8], expectedTxId: U16, expectedFc: U8, limits: ModbusLimits) -> Result[DecodedRegisters,ModbusErrorKind]` — Zero-allocation `@NoGC` decoder for TCP FC03/FC04 register responses.
+- `pub struct TcpResponse { pub header: MbapHeader pub response: ModbusResponse }` — Decoded Modbus TCP response frame.
+- `pub fun EncodeTcpRequest(txId: U16, unitId: U8, req: ModbusRequest) -> Result[List[U8],ModbusError]` [HAS_GC] — Encodes a Modbus TCP request frame (7B MBAP + PDU) with default `ModbusLimits`.
+- `pub fun EncodeTcpRequestWith(txId: U16, unitId: U8, req: ModbusRequest, limits: ModbusLimits) -> Result[List[U8],ModbusError]` [HAS_GC] — Encodes a Modbus TCP request frame enforcing `limits`.
+- `pub fun DecodeTcpResponse(frame: Slice[U8], expectedTxId: U16) -> Result[TcpResponse,ModbusError]` [HAS_GC] — Decodes a Modbus TCP response frame and verifies `txId == expectedTxId`.
+- `pub fun DecodeTcpResponseWith(frame: Slice[U8], expectedTxId: U16, limits: ModbusLimits) -> Result[TcpResponse,ModbusError]` [HAS_GC] — Decodes a Modbus TCP response frame enforcing `expectedTxId` and `limits`.
+- `pub enum ModbusRequest { ReadCoils(U16, U16) ReadDiscreteInputs(U16, U16) ReadHoldingRegisters(U16, U16) ReadInputRegisters(U16, U16) WriteSingleCoil(U16, Bool) WriteSingleRegister(U16, U16) WriteMultipleCoils(U16, List[Bool]) WriteMultipleRegisters(U16, List[U16]) }` — High-level Modbus request PDU for FC01-FC06 and FC15-FC16.
+- `pub enum ModbusResponse { Coils(U8, List[U8]) Registers(U8, List[U16]) WriteSingle(U8, U16, U16) WriteMultiple(U8, U16, U16) }` — High-level decoded Modbus response PDU for FC01-FC06 and FC15-FC16.
+- `pub fun PackCoils(coils: Slice[Bool]) -> List[U8]` [HAS_GC] — Packs booleans LSB-first into Modbus wire bytes.
+- `pub fun UnpackCoils(packed: Slice[U8], count: I64) -> List[Bool]` [HAS_GC] — Unpacks `count` LSB-first coil bits from Modbus wire bytes.
+
